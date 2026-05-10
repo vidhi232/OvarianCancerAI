@@ -1,0 +1,9 @@
+venv/
+dataset/
+outputs/
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+models/*.pth
+kaggle.json
