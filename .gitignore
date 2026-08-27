@@ -1,4 +1,5 @@
-venv/
+*.zip
+test.JPGyvenv/
 dataset/
 outputs/
 __pycache__/

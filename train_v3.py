@@ -1,3 +1,8 @@
+# ============================================
+# OVARIAN CANCER CLASSIFICATION TRAINING
+# WITH VISUALIZATIONS
+# ============================================
+
 import os
 import cv2
 import copy
@@ -43,12 +48,15 @@ from collections import Counter
 # CONFIG
 # =========================
 
-DATASET_DIR = "dataset"
+DATASET_DIR = "OvarianCancer"
 
 NUM_CLASSES = 5
 BATCH_SIZE = 8
 EPOCHS = 30
 IMAGE_SIZE = 300
+
+OUTPUT_DIR = "outputs"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 DEVICE = (
     "mps"
@@ -75,7 +83,7 @@ def seed_everything(seed=42):
 seed_everything()
 
 # =========================
-# CLAHE + STAIN NORMALIZATION
+# CLAHE + PREPROCESSING
 # =========================
 
 def preprocess_image(image):
@@ -133,6 +141,89 @@ val_transform = A.Compose([
     ToTensorV2()
 
 ])
+
+# =========================
+# VISUALIZATION FUNCTIONS
+# =========================
+
+def save_clahe_visualization():
+
+    sample_class = CLASS_NAMES[0]
+
+    sample_dir = os.path.join(DATASET_DIR, sample_class)
+
+    sample_img = os.listdir(sample_dir)[0]
+
+    img_path = os.path.join(sample_dir, sample_img)
+
+    original = cv2.imread(img_path)
+    original = cv2.cvtColor(original, cv2.COLOR_BGR2RGB)
+
+    enhanced = preprocess_image(cv2.imread(img_path))
+
+    plt.figure(figsize=(10, 5))
+
+    plt.subplot(1, 2, 1)
+    plt.imshow(original)
+    plt.title("Original Image")
+    plt.axis("off")
+
+    plt.subplot(1, 2, 2)
+    plt.imshow(enhanced)
+    plt.title("CLAHE Enhanced Image")
+    plt.axis("off")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(OUTPUT_DIR, "clahe_comparison.png")
+    )
+
+    plt.close()
+
+def save_augmentation_visualization():
+
+    sample_class = CLASS_NAMES[0]
+
+    sample_dir = os.path.join(DATASET_DIR, sample_class)
+
+    sample_img = os.listdir(sample_dir)[0]
+
+    img_path = os.path.join(sample_dir, sample_img)
+
+    image = cv2.imread(img_path)
+    image = preprocess_image(image)
+
+    transformed = train_transform(image=image)["image"]
+
+    transformed = transformed.permute(1, 2, 0).cpu().numpy()
+
+    transformed = (transformed - transformed.min()) / (
+        transformed.max() - transformed.min()
+    )
+
+    plt.figure(figsize=(10, 5))
+
+    plt.subplot(1, 2, 1)
+    plt.imshow(image)
+    plt.title("Original")
+    plt.axis("off")
+
+    plt.subplot(1, 2, 2)
+    plt.imshow(transformed)
+    plt.title("Augmented")
+    plt.axis("off")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(OUTPUT_DIR, "augmentation_comparison.png")
+    )
+
+    plt.close()
+
+save_clahe_visualization()
+save_augmentation_visualization()
 
 # =========================
 # DATASET
@@ -338,6 +429,16 @@ class FocalLoss(nn.Module):
         return focal_loss
 
 # =========================
+# METRIC STORAGE
+# =========================
+
+train_acc_history = []
+val_acc_history = []
+
+train_loss_history = []
+val_loss_history = []
+
+# =========================
 # TRAINING LOOP
 # =========================
 
@@ -350,6 +451,14 @@ skf = StratifiedKFold(
 best_acc = 0
 
 fold_no = 1
+
+final_targets = []
+final_preds = []
+final_probs = []
+
+final_precision = 0
+final_recall = 0
+final_f1 = 0
 
 for train_idx, val_idx in skf.split(image_paths, labels):
 
@@ -458,6 +567,8 @@ for train_idx, val_idx in skf.split(image_paths, labels):
             train_preds
         )
 
+        train_loss = running_loss / len(train_loader)
+
         # ======================
         # VALIDATION
         # ======================
@@ -471,7 +582,7 @@ for train_idx, val_idx in skf.split(image_paths, labels):
 
         top3_correct = 0
 
-        val_loss = 0
+        val_running_loss = 0
 
         with torch.no_grad():
 
@@ -484,7 +595,7 @@ for train_idx, val_idx in skf.split(image_paths, labels):
 
                 loss = criterion(outputs, labels_batch)
 
-                val_loss += loss.item()
+                val_running_loss += loss.item()
 
                 probs = torch.softmax(outputs, dim=1)
 
@@ -505,6 +616,8 @@ for train_idx, val_idx in skf.split(image_paths, labels):
                         top3_correct += 1
 
         val_acc = accuracy_score(val_targets, val_preds)
+
+        val_loss = val_running_loss / len(val_loader)
 
         precision = precision_score(
             val_targets,
@@ -550,9 +663,23 @@ for train_idx, val_idx in skf.split(image_paths, labels):
 
         print(f"Top-3 Accuracy: {top3_acc:.4f}")
 
+        train_acc_history.append(train_acc)
+        val_acc_history.append(val_acc)
+
+        train_loss_history.append(train_loss)
+        val_loss_history.append(val_loss)
+
         if val_acc > best_acc:
 
             best_acc = val_acc
+
+            final_targets = val_targets
+            final_preds = val_preds
+            final_probs = val_probs
+
+            final_precision = precision
+            final_recall = recall
+            final_f1 = f1
 
             torch.save(
                 model.state_dict(),
@@ -563,6 +690,166 @@ for train_idx, val_idx in skf.split(image_paths, labels):
 
     fold_no += 1
 
+# =========================
+# ACCURACY CURVE
+# =========================
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(train_acc_history, label="Train Accuracy")
+plt.plot(val_acc_history, label="Validation Accuracy")
+
+plt.xlabel("Epoch")
+plt.ylabel("Accuracy")
+
+plt.title("Training vs Validation Accuracy")
+
+plt.legend()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "accuracy_curve.png")
+)
+
+plt.close()
+
+# =========================
+# LOSS CURVE
+# =========================
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(train_loss_history, label="Train Loss")
+plt.plot(val_loss_history, label="Validation Loss")
+
+plt.xlabel("Epoch")
+plt.ylabel("Loss")
+
+plt.title("Training vs Validation Loss")
+
+plt.legend()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "loss_curve.png")
+)
+
+plt.close()
+
+# =========================
+# CONFUSION MATRIX
+# =========================
+
+cm = confusion_matrix(
+    final_targets,
+    final_preds
+)
+
+plt.figure(figsize=(8, 6))
+
+sns.heatmap(
+    cm,
+    annot=True,
+    fmt="d",
+    cmap="Blues",
+    xticklabels=CLASS_NAMES,
+    yticklabels=CLASS_NAMES
+)
+
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
+
+plt.title("Confusion Matrix")
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "confusion_matrix.png")
+)
+
+plt.close()
+
+# =========================
+# ROC CURVE
+# =========================
+
+final_targets_bin = label_binarize(
+    final_targets,
+    classes=[0,1,2,3,4]
+)
+
+plt.figure(figsize=(8, 6))
+
+for i in range(NUM_CLASSES):
+
+    fpr, tpr, _ = roc_curve(
+        final_targets_bin[:, i],
+        np.array(final_probs)[:, i]
+    )
+
+    roc_auc = auc(fpr, tpr)
+
+    plt.plot(
+        fpr,
+        tpr,
+        label=f"{CLASS_NAMES[i]} (AUC={roc_auc:.2f})"
+    )
+
+plt.plot([0, 1], [0, 1], linestyle="--")
+
+plt.xlabel("False Positive Rate")
+plt.ylabel("True Positive Rate")
+
+plt.title("ROC Curve")
+
+plt.legend()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "roc_curve.png")
+)
+
+plt.close()
+
+# =========================
+# METRICS BAR CHART
+# =========================
+
+metrics = [
+    final_precision,
+    final_recall,
+    final_f1
+]
+
+metric_names = [
+    "Precision",
+    "Recall",
+    "F1 Score"
+]
+
+plt.figure(figsize=(7, 5))
+
+bars = plt.bar(metric_names, metrics)
+
+for bar in bars:
+
+    yval = bar.get_height()
+
+    plt.text(
+        bar.get_x() + bar.get_width()/2,
+        yval,
+        round(yval, 3),
+        ha='center',
+        va='bottom'
+    )
+
+plt.ylim(0, 1)
+
+plt.title("Precision / Recall / F1 Score")
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "metrics_bar_chart.png")
+)
+
+plt.close()
+
 print("\nTRAINING COMPLETE")
 
 print(f"\nBEST VALIDATION ACCURACY: {best_acc:.4f}")
+
+print("\nALL VISUALIZATIONS SAVED IN outputs/")

@@ -1,43 +1,100 @@
-import torch
-import torch.nn as nn
-import timm
+import os
 import cv2
+import timm
+import torch
 import numpy as np
-from PIL import Image
 import matplotlib.pyplot as plt
+
+from PIL import Image
+
+import torch.nn as nn
+
 from torchvision import transforms
-import torch.nn.functional as F
 
 # =========================
-# DEVICE
+# CONFIG
 # =========================
 
-device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+MODEL_PATH = "models/best_model_v3.pth"
 
-print(f"\nUSING DEVICE: {device}")
+TEST_IMAGE = "test.JPG"
+
+DATASET_DIR = "OvarianCancer"
+
+IMAGE_SIZE = 300
+
+OUTPUT_DIR = "outputs"
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+DEVICE = (
+    "mps"
+    if torch.backends.mps.is_available()
+    else "cuda"
+    if torch.cuda.is_available()
+    else "cpu"
+)
+
+CLASS_NAMES = sorted([
+    d for d in os.listdir(DATASET_DIR)
+    if os.path.isdir(os.path.join(DATASET_DIR, d))
+])
+
+NUM_CLASSES = len(CLASS_NAMES)
+
+print("DEVICE:", DEVICE)
+print("CLASSES:", CLASS_NAMES)
 
 # =========================
-# CLASS NAMES
+# PREPROCESSING
 # =========================
 
-class_names = [
-    "Clear_Cell",
-    "Endometri",
-    "Mucinous",
-    "Non_Cancerous",
-    "Serous"
-]
+def preprocess_image_cv(image):
+
+    image = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+
+    l, a, b = cv2.split(image)
+
+    clahe = cv2.createCLAHE(
+        clipLimit=2.0,
+        tileGridSize=(8, 8)
+    )
+
+    l = clahe.apply(l)
+
+    image = cv2.merge((l, a, b))
+
+    image = cv2.cvtColor(image, cv2.COLOR_LAB2RGB)
+
+    return image
+
+transform = transforms.Compose([
+
+    transforms.ToPILImage(),
+
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+
+    transforms.ToTensor(),
+
+    transforms.Normalize(
+        mean=[0.485, 0.456, 0.406],
+        std=[0.229, 0.224, 0.225]
+    )
+
+])
 
 # =========================
-# CBAM BLOCKS
+# CBAM ATTENTION
 # =========================
 
 class ChannelAttention(nn.Module):
 
     def __init__(self, in_planes, ratio=8):
-        super(ChannelAttention, self).__init__()
+
+        super().__init__()
 
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
+
         self.max_pool = nn.AdaptiveMaxPool2d(1)
 
         self.fc = nn.Sequential(
@@ -51,22 +108,23 @@ class ChannelAttention(nn.Module):
     def forward(self, x):
 
         avg_out = self.fc(self.avg_pool(x))
+
         max_out = self.fc(self.max_pool(x))
 
         out = avg_out + max_out
 
         return self.sigmoid(out)
 
-
 class SpatialAttention(nn.Module):
 
     def __init__(self, kernel_size=7):
-        super(SpatialAttention, self).__init__()
+
+        super().__init__()
 
         self.conv = nn.Conv2d(
             2,
             1,
-            kernel_size=kernel_size,
+            kernel_size,
             padding=kernel_size // 2,
             bias=False
         )
@@ -85,11 +143,11 @@ class SpatialAttention(nn.Module):
 
         return self.sigmoid(x)
 
-
 class CBAM(nn.Module):
 
     def __init__(self, channels):
-        super(CBAM, self).__init__()
+
+        super().__init__()
 
         self.ca = ChannelAttention(channels)
 
@@ -109,9 +167,9 @@ class CBAM(nn.Module):
 
 class OvarianCancerModel(nn.Module):
 
-    def __init__(self, num_classes=5):
+    def __init__(self):
 
-        super(OvarianCancerModel, self).__init__()
+        super().__init__()
 
         self.backbone = timm.create_model(
             "tf_efficientnetv2_s",
@@ -133,7 +191,8 @@ class OvarianCancerModel(nn.Module):
 
             nn.Dropout(0.5),
 
-            nn.Linear(512, num_classes)
+            nn.Linear(512, NUM_CLASSES)
+
         )
 
     def forward(self, x):
@@ -148,162 +207,167 @@ class OvarianCancerModel(nn.Module):
 
         x = x.view(x.size(0), -1)
 
-        out = self.classifier(x)
+        x = self.classifier(x)
 
-        return out
+        return x
 
 # =========================
 # LOAD MODEL
 # =========================
 
-model = OvarianCancerModel().to(device)
+model = OvarianCancerModel().to(DEVICE)
 
-model.load_state_dict(
-    torch.load(
-        "models/best_model_v3.pth",
-        map_location=device
-    )
+checkpoint = torch.load(
+    MODEL_PATH,
+    map_location=DEVICE
 )
+
+model.load_state_dict(checkpoint)
 
 model.eval()
 
 print("\nMODEL LOADED SUCCESSFULLY")
 
 # =========================
-# IMAGE TRANSFORM
+# LOAD TEST IMAGE
 # =========================
 
-transform = transforms.Compose([
+original_bgr = cv2.imread(TEST_IMAGE)
 
-    transforms.Resize((300, 300)),
+if original_bgr is None:
+    raise FileNotFoundError(f"Image not found: {TEST_IMAGE}")
 
-    transforms.ToTensor(),
+processed_rgb = preprocess_image_cv(original_bgr)
 
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std=[0.229, 0.224, 0.225]
-    )
-])
+input_tensor = transform(processed_rgb).unsqueeze(0).to(DEVICE)
 
 # =========================
-# LOAD IMAGE
+# PREDICTION
 # =========================
 
-image_path = "test.jpg"
+with torch.no_grad():
 
-image = Image.open(image_path).convert("RGB")
+    outputs = model(input_tensor)
 
-input_tensor = transform(image).unsqueeze(0).to(device)
+    probs = torch.softmax(outputs, dim=1)
 
-# =========================
-# FORWARD PASS
-# =========================
+    pred_class = torch.argmax(probs, dim=1).item()
 
-features = model.backbone(input_tensor)
+prediction = CLASS_NAMES[pred_class]
 
-feature_map = features[-1]
+confidence = probs[0][pred_class].item() * 100
 
-feature_map.requires_grad_(True)
+print("\n========== PREDICTION ==========")
 
-x = model.cbam(feature_map)
+print(f"Predicted Class : {prediction}")
 
-x = model.pool(x)
-
-x = x.view(x.size(0), -1)
-
-output = model.classifier(x)
+print(f"Confidence      : {confidence:.2f}%")
 
 # =========================
-# TOP 3 PREDICTIONS
+# GRAD-CAM
 # =========================
 
-probabilities = F.softmax(output, dim=1)
+gradients = None
+activations = None
 
-top3_prob, top3_catid = torch.topk(probabilities, 3)
+def backward_hook(module, grad_input, grad_output):
+    global gradients
+    gradients = grad_output[0]
 
-print("\n========== TOP 3 PREDICTIONS ==========\n")
+def forward_hook(module, input, output):
+    global activations
+    activations = output
 
-for i in range(3):
+target_layer = model.backbone.feature_info[-1]["module"]
 
-    class_name = class_names[top3_catid[0][i]]
+layer = dict(model.backbone.named_modules())[target_layer]
 
-    confidence = top3_prob[0][i].item() * 100
+layer.register_forward_hook(forward_hook)
 
-    print(f"{i+1}. {class_name} --> {confidence:.2f}%")
+layer.register_full_backward_hook(backward_hook)
 
-# =========================
-# GRADCAM
-# =========================
+# Forward pass again
+outputs = model(input_tensor)
 
-pred_class = output.argmax(dim=1)
+target = outputs[0][pred_class]
 
 model.zero_grad()
 
-output[0, pred_class].backward()
-
-grads = feature_map.grad
-
-weights = grads.mean(dim=(2, 3), keepdim=True)
-
-cam = (weights * feature_map).sum(dim=1).squeeze()
-
-cam = F.relu(cam)
-
-cam = cam.detach().cpu().numpy()
-
-cam = cv2.resize(cam, (300, 300))
-
-cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
+target.backward()
 
 # =========================
-# HEATMAP
+# CREATE HEATMAP
 # =========================
 
-original = cv2.imread(image_path)
+pooled_gradients = torch.mean(
+    gradients,
+    dim=[0, 2, 3]
+)
 
-original = cv2.cvtColor(original, cv2.COLOR_BGR2RGB)
+activations = activations.detach()[0]
 
-original = cv2.resize(original, (300, 300))
+for i in range(activations.shape[0]):
+
+    activations[i, :, :] *= pooled_gradients[i]
+
+heatmap = torch.mean(activations, dim=0).cpu().numpy()
+
+heatmap = np.maximum(heatmap, 0)
+
+heatmap /= np.max(heatmap)
+
+heatmap = cv2.resize(
+    heatmap,
+    (processed_rgb.shape[1], processed_rgb.shape[0])
+)
+
+heatmap = np.uint8(255 * heatmap)
 
 heatmap = cv2.applyColorMap(
-    np.uint8(255 * cam),
+    heatmap,
     cv2.COLORMAP_JET
 )
 
-heatmap = cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)
-
-overlay = heatmap * 0.4 + original * 0.6
+overlay = cv2.addWeighted(
+    cv2.cvtColor(processed_rgb, cv2.COLOR_RGB2BGR),
+    0.6,
+    heatmap,
+    0.4,
+    0
+)
 
 # =========================
-# DISPLAY
+# SAVE GRADCAM
 # =========================
 
 plt.figure(figsize=(15, 5))
 
 plt.subplot(1, 3, 1)
-
-plt.imshow(original)
-
+plt.imshow(cv2.cvtColor(original_bgr, cv2.COLOR_BGR2RGB))
 plt.title("Original Image")
-
 plt.axis("off")
 
 plt.subplot(1, 3, 2)
-
-plt.imshow(heatmap)
-
-plt.title("GradCAM Heatmap")
-
+plt.imshow(processed_rgb)
+plt.title("CLAHE Enhanced")
 plt.axis("off")
 
 plt.subplot(1, 3, 3)
-
-plt.imshow(np.uint8(overlay))
-
-plt.title("Explainable AI Overlay")
-
+plt.imshow(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB))
+plt.title(f"Grad-CAM\n{prediction}")
 plt.axis("off")
 
 plt.tight_layout()
 
-plt.show()
+save_path = os.path.join(
+    OUTPUT_DIR,
+    "gradcam_result.png"
+)
+
+plt.savefig(save_path)
+
+plt.close()
+
+print(f"\nGrad-CAM saved to: {save_path}")
+
+print("\nTESTING COMPLETE")
